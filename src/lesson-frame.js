@@ -400,38 +400,45 @@ export function createLessonFrame({ course, lesson, lessons, fontScale = 1, init
       clearInterval(tapWatch);
       if (!gestureClean || navigator.userActivation?.isActive) return;
       gestureClean = false;
+      watchFrom = at;
       tapWatch = setInterval(() => {
-        const late = performance.now() - at > TAP_MS;
-        if (!late && gestureInLesson && navigator.userActivation?.isActive && lastAppGesture < at) gestureClean = true;
-        if (late || gestureClean || !gestureInLesson) clearInterval(tapWatch);
+        watchTap();
+        if (performance.now() - at > TAP_MS || gestureClean || !gestureInLesson) { clearInterval(tapWatch); watchFrom = null; }
       }, 25);
     }, 0);
+  };
+  // The check of the watch above, also at once when a message of the lesson
+  // asks for the gesture (T026-D1: the lrn:tap of a finger can come before the
+  // next tick of the watch — dropping it would also take the focus back).
+  let watchFrom = null;
+  const watchTap = () => {
+    const at = watchFrom;
+    if (at === null || performance.now() - at > TAP_MS) return;
+    if (gestureInLesson && navigator.userActivation?.isActive && lastAppGesture < at) gestureClean = true;
   };
   // The ends of a press count too: a touch gives its activation at touchend /
   // pointerup, a long press may end more than 5 s after its touchstart (T042-I3).
   const APP_GESTURES = ['pointerdown', 'mousedown', 'touchstart', 'keydown', 'pointerup', 'mouseup', 'touchend', 'keyup', 'click'];
   for (const type of APP_GESTURES) window.addEventListener(type, onAppGesture, { capture: true, passive: true });
   window.addEventListener('blur', onWindowBlur);
-  // T026-D1: while the frame keeps the focus, a new tap in the lesson is no new
-  // blur — the gesture used to stay "unsure" for good after the app gave the
-  // focus to the frame or after a tap within 5 s of a press in the app. The
-  // tap itself tells: a live activation of the page while the app saw no
-  // pointer / key for longer than an activation lives (all its presses and
-  // their ends are seen above, in the capture phase) can only come from a
-  // gesture of the user in the lesson — a lesson cannot make an activation,
-  // and it has no frames of its own (D-034).
-  const ACTIVATION_SLACK_MS = 250;
   /** false | 'clean' | 'unsure' */
-  const lessonGesture = () => {
-    if (document.activeElement !== frame || navigator.userActivation?.isActive !== true) return false;
-    if (gestureInLesson && gestureClean) return 'clean';
-    if (performance.now() - lastAppGesture > ACTIVATION_MS + ACTIVATION_SLACK_MS) {
-      gestureInLesson = true;
-      gestureClean = true;
-      clearInterval(tapWatch);
-      return 'clean';
-    }
-    return gestureInLesson ? 'unsure' : false;
+  const lessonGesture = () => (watchTap(), gestureInLesson && document.activeElement === frame && navigator.userActivation?.isActive === true
+    ? (gestureClean ? 'clean' : 'unsure') : false);
+  // T026-D1: while the frame keeps the focus, a new tap in the lesson is no new
+  // blur, and the gesture stays what it was — "unsure" for good after a tap
+  // within 5 s of a press in the app (or after the app gave the frame the
+  // focus). So when something of the lesson is dropped for want of a clean
+  // gesture, the app takes the focus back (at most twice a second): the next
+  // real tap in the lesson is a new blur, clean once 5 s have passed.
+  let lastDrop = -Infinity;
+  const reclaimFocus = () => {
+    const now = performance.now();
+    if (destroyed || document.activeElement !== frame || now - lastDrop < 500) return;
+    lastDrop = now;
+    gestureInLesson = false;
+    clearInterval(tapWatch);
+    watchFrom = null;
+    frame.blur();
   };
 
   // The question of an unsure link: one at a time, in the app (never in the lesson).
@@ -443,7 +450,6 @@ export function createLessonFrame({ course, lesson, lessons, fontScale = 1, init
   // was what made the next blur an "unsure" gesture at once.
   let asking = null;
   let refused = false;
-  let lastDrop = -Infinity;
   const askFirst = (text, go) => {
     if (asking || destroyed) return;
     const done = () => { asking?.remove(); asking = null; };
@@ -471,10 +477,9 @@ export function createLessonFrame({ course, lesson, lessons, fontScale = 1, init
       if (gesture === 'clean') { fn(); return; }
       if (refused) {
         warn('refused before, unsure gesture: lrn:link', url.href);
-        // The focus back to the app (at most twice a second), so that the next
-        // real tap in the lesson is a new blur — clean once 5 s have passed.
-        const now = performance.now();
-        if (document.activeElement === frame && now - lastDrop > 500) { lastDrop = now; gestureInLesson = false; frame.blur(); }
+        // The focus back to the app, so that the next real tap in the lesson
+        // is a new blur — clean once 5 s have passed.
+        reclaimFocus();
         return;
       }
       askFirst(text, fn);
@@ -590,7 +595,7 @@ export function createLessonFrame({ course, lesson, lessons, fontScale = 1, init
       // clean gesture: a lesson that takes the focus itself right after a press in
       // the app ("unsure") must not close what the user has just opened. Escape
       // with the focus in the app is the app's own key and always works.
-      if (lessonGesture() !== 'clean') { warn('no clean user gesture in the lesson: lrn:escape'); return; }
+      if (lessonGesture() !== 'clean') { reclaimFocus(); warn('no clean user gesture in the lesson: lrn:escape'); return; }
       onEscape?.();
     },
     'lrn:stroked'(m) {
@@ -613,7 +618,12 @@ export function createLessonFrame({ course, lesson, lessons, fontScale = 1, init
       if (annotationId !== null && !known.has(annotationId)) { warn('unknown annotation: lrn:tap'); return; }
       // T024-S3 / T042-S1: only a tap of the user in the lesson (a clean gesture)
       // opens a note / a question; with an "unsure" one it is only dropped.
-      if (annotationId !== null && lessonGesture() !== 'clean') { warn('no clean user gesture in the lesson: lrn:tap'); return; }
+      // T026-D1: a tap of the lesson without a clean gesture (also one on no
+      // annotation) gives the focus back to the app, so that the user's next
+      // tap is judged anew.
+      const clean = lessonGesture() === 'clean';
+      if (!clean) reclaimFocus();
+      if (annotationId !== null && !clean) { warn('no clean user gesture in the lesson: lrn:tap'); return; }
       onTap?.(annotationId === null ? null : known.get(annotationId));
     },
     'lrn:anchored'({ results, textLength: reported }) {
