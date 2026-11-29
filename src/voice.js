@@ -48,7 +48,7 @@ export function voiceError(code) {
     case 'no-speech':
       return { text: 'Нищо не се чу. Натисни 🎤 и говори.' };
     case 'audio-capture':
-      return { text: 'Микрофонът не е достъпен (няма микрофон или се ползва от друго приложение).' };
+      return { text: 'Микрофонът не е достъпен (няма микрофон, ползва се от друго приложение или още се освобождава). Натисни 🎤 пак след секунда.' };
     case 'language-not-supported':
       return { text: 'Гласовото въвеждане на български не се поддържа тук. Ползвай диктовката на клавиатурата.', hide: true };
     case 'aborted':
@@ -59,6 +59,14 @@ export function voiceError(code) {
 }
 
 export const SCREEN_OFF_TEXT = 'Диктовката спря, когато екранът се изключи. Натисни 🎤, за да продължиш.';
+const LISTEN_TEXT = 'Слуша… Говори; натисни 🎤 пак, за да спреш.';
+// T-078: every end says what happened (no "dead" 🎤).
+export const PAUSE_TEXT = 'Диктовката спря (пауза). Натисни 🎤, за да говориш пак.';
+export const PAUSE_TEXT_GOT = 'Диктовката спря след пауза; текстът е в полето. Натисни 🎤, за да продължиш.';
+export const NOT_READY_TEXT = 'Микрофонът още не е готов. Натисни 🎤 пак след секунда.';
+export const TAKEN_TEXT = 'Диктовката беше прекъсната (микрофонът е зает). Натисни 🎤 пак.';
+const EARLY_END_MS = 1500; // an end this soon after the start, with nothing heard: Chrome was not ready
+const RETRY_MS = 500;
 
 const live = new Set(); // the open voice inputs (a page listens to one at a time)
 const all = new Set(); // every voice input not destroyed (the cursor after the screen came back)
@@ -118,12 +126,14 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
     if (!ok && listening) stop();
   };
   const paint = () => {
-    button.setAttribute('aria-pressed', String(listening));
-    button.classList.toggle('voice__button--on', listening);
-    const name = listening ? 'Спри гласовото въвеждане' : label;
+    // T-078: while it is stopping the 🎤 shows idle (or on again, when pressed again meanwhile).
+    const on = stopping ? restart : listening;
+    button.setAttribute('aria-pressed', String(on));
+    button.classList.toggle('voice__button--on', on);
+    const name = on ? 'Спри гласовото въвеждане' : label;
     button.setAttribute('aria-label', name);
     button.title = name;
-    element.dataset.state = listening ? 'listening' : 'idle';
+    element.dataset.state = stopping ? (restart ? 'restarting' : 'stopping') : listening ? 'listening' : 'idle';
   };
 
   /** Put `text` into the field at the cursor (a space before it when needed), as typing would. */
@@ -177,16 +187,42 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
     paint();
   };
 
+  // T-078 (no "dead" press): the states of a recognition the user cannot see.
+  let stopping = false; // stop() asked, the end (onend) not here yet: the 🎤 already shows idle
+  let restart = false; // pressed again while stopping: listens again at the end
+  let userStopped = false; // the end comes from the user's stop (not from the browser)
+  let startedAt = 0;
+  let retried = false; // one quiet retry of a start that ended at once
+  let retryTimer = 0;
+
   function start() {
-    const Rec = recognitionClass();
-    if (!Rec || listening || destroyed) return;
+    if (!recognitionClass() || destroyed) return;
+    if (stopping) { // the end is coming: listen again then (a second press while stopping: no)
+      restart = !restart;
+      status.textContent = restart ? LISTEN_TEXT : 'Спира…';
+      paint();
+      return;
+    }
+    if (listening) return;
     stopAllVoice(); // one at a time
     failed = null;
     cancelled = false;
     screenOff = false;
     heard = '';
     gotText = false;
+    retried = false;
     at = [field.selectionStart ?? field.value.length, field.selectionEnd ?? field.value.length];
+    if (!begin()) return;
+    listening = true;
+    live.add(api);
+    holdWake('voice'); // T-078: the screen stays on while 🎤 listens
+    status.textContent = LISTEN_TEXT;
+    paint();
+  }
+  /** A new recognizer for this field (also a quiet retry). False: it did not start. */
+  function begin() {
+    const Rec = recognitionClass();
+    let abortedErr = false;
     try {
       rec = new Rec();
       rec.lang = VOICE_LANG;
@@ -199,6 +235,7 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
         const msg = voiceError(code);
         // T042-D1: "aborted" (abort(), or the system took the microphone) is an
         // end, not a failure: onend then clears "Слуша…" (or says "Готово…").
+        if (code === 'aborted') abortedErr = true;
         failed = msg ? code : null;
         if (msg) status.textContent = msg.text;
         if (msg?.hide) { element.dataset.unsupported = failed; show(); }
@@ -211,31 +248,66 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
         if (!cancelled) commitHeard();
         else { heard = ''; interim.textContent = ''; interim.hidden = true; }
         if (listening && document.visibilityState === 'hidden') screenOff = true;
+        const byUser = userStopped || stopping;
+        const again = restart && !cancelled && !screenOff && !destroyed;
+        stopping = false;
+        restart = false;
+        userStopped = false;
+        // T-078: a start that ended at once, by itself, with nothing heard (Chrome
+        // has not let the microphone go yet — after another field, a stop just
+        // before, the screen back on): one quiet retry; then a clear message.
+        const atOnce = !byUser && !cancelled && !screenOff && !destroyed && !failed && !gotText
+          && performance.now() - startedAt < EARLY_END_MS && document.visibilityState !== 'hidden';
+        if (atOnce && !retried) {
+          retried = true;
+          clearTimeout(retryTimer);
+          retryTimer = setTimeout(() => {
+            if (destroyed || !listening || rec) return;
+            if (!begin()) { over(); status.textContent = NOT_READY_TEXT; }
+          }, RETRY_MS);
+          return;
+        }
         over();
         if (cancelled) status.textContent = '';
         else if (screenOff) status.textContent = SCREEN_OFF_TEXT;
-        else if (!failed) status.textContent = gotText ? 'Готово: провери текста преди запис.' : '';
+        else if (failed) { /* the message of the error stays */ }
+        else if (byUser) status.textContent = gotText ? 'Готово: провери текста преди запис.' : '';
+        else if (atOnce) status.textContent = NOT_READY_TEXT;
+        else if (abortedErr && !gotText) status.textContent = TAKEN_TEXT;
+        else status.textContent = gotText ? PAUSE_TEXT_GOT : PAUSE_TEXT;
+        if (again) start();
       };
+      startedAt = performance.now();
       rec.start();
+      return true;
     } catch (err) {
       console.warn('EasyLRN: voice input did not start:', err?.name || err);
       rec = null;
       status.textContent = 'Гласовото въвеждане не сработи. Опитай пак.';
-      return;
+      return false;
     }
-    listening = true;
-    live.add(api);
-    holdWake('voice'); // T-078: the screen stays on while 🎤 listens
-    status.textContent = 'Слуша… Говори; натисни 🎤 пак, за да спреш.';
-    paint();
   }
   function stop() {
-    if (!rec) { listening = false; paint(); return; }
+    if (!rec) {
+      clearTimeout(retryTimer);
+      if (listening) { over(); status.textContent = gotText ? 'Готово: провери текста преди запис.' : ''; }
+      listening = false;
+      paint();
+      return;
+    }
+    // T-078: idle at once (the end may take a while in Chrome); a press now listens again at the end.
+    userStopped = true;
+    stopping = true;
+    restart = false;
+    if (!failed) status.textContent = 'Спира…';
+    paint();
     try { rec.stop(); } catch { /* already stopped */ }
   }
   /** Stop now and drop what was not final yet (the field is sent / emptied). */
   function cancel() {
-    if (!rec) return;
+    clearTimeout(retryTimer);
+    restart = false;
+    if (!rec) { if (listening) { over(); status.textContent = ''; } return; }
     cancelled = true;
     heard = '';
     status.textContent = '';
@@ -249,10 +321,14 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
    * is frozen). The status says why.
    */
   function suspend() {
-    if (!rec || !listening) return;
+    clearTimeout(retryTimer);
+    if (!listening) return;
+    if (!rec) { screenOff = true; stopping = false; restart = false; status.textContent = SCREEN_OFF_TEXT; over(); return; }
     const r = rec;
     commitHeard();
     screenOff = true;
+    stopping = false;
+    restart = false;
     r.onresult = null;
     r.onerror = null;
     rec = null;
@@ -273,7 +349,7 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
   const keep = (e) => { if (e.isTrusted && e.cancelable) e.preventDefault(); };
   button.addEventListener('pointerdown', keep);
   button.addEventListener('mousedown', keep);
-  button.addEventListener('click', () => { if (listening) stop(); else start(); });
+  button.addEventListener('click', () => { if (listening && !stopping) stop(); else start(); });
   const onLine = () => show();
   window.addEventListener('online', onLine);
   window.addEventListener('offline', onLine);
@@ -291,6 +367,9 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
       // T-078: a panel closing while 🎤 listens keeps what was heard (the field is saved after this).
       if (rec && listening) commitHeard();
       destroyed = true;
+      clearTimeout(retryTimer);
+      stopping = false;
+      restart = false;
       if (rec) { rec.onresult = null; try { rec.abort(); } catch { /* gone */ } }
       live.delete(api);
       all.delete(api);

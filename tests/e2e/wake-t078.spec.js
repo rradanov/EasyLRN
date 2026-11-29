@@ -66,10 +66,20 @@ function fakeSpeech({ api = true } = {}) {
     if (!opts.api) return;
     class FakeRecognition {
       constructor() { this.lang = ''; this.interimResults = false; this.continuous = false; this.results = []; window.__voice.made++; window.__voice.last = this; }
-      start() { if (this.running) throw new Error('InvalidStateError'); this.running = true; window.__voice.started++; }
-      stop() { window.__voice.stopped++; this.finish(); }
+      start() {
+        if (this.running) throw new Error('InvalidStateError');
+        this.running = true;
+        window.__voice.started++;
+        // T-078: Chrome has not let the microphone go yet: this start ends at once ("aborted" or a plain end).
+        if (window.__busy > 0) {
+          window.__busy--;
+          setTimeout(() => { if (window.__busyKind === 'aborted') this.onerror?.({ error: 'aborted' }); this.finish(); }, 30);
+        }
+      }
+      stop() { window.__voice.stopped++; this.finish(window.__stopDelay); }
       abort() { window.__voice.aborted++; this.finish(); }
-      finish() { if (!this.running) return; this.running = false; setTimeout(() => this.onend?.({}), 10); }
+      // T-078: Chrome takes a while to end after stop() (window.__stopDelay, ms).
+      finish(delay = 10) { if (!this.running) return; this.running = false; setTimeout(() => this.onend?.({}), delay ?? 10); }
       emit(text, final) {
         // The browser keeps one list: the finished results, then the one being heard.
         const done = this.results.filter((r) => r.isFinal);
@@ -524,5 +534,156 @@ test.describe('T078-W the screen wake lock', () => {
     expect(await noteText(page).inputValue()).toBe('работи и така');
     await show(page);
     await expect(voiceStatus(page)).toHaveText(SCREEN_OFF);
+  });
+});
+
+test.describe('T078-M the 🎤 is never a "dead" press: a clear state and a message in Bulgarian', () => {
+  test.beforeEach(({}, ti) => landscapeOnly(ti));
+  const running = (page) => page.evaluate(() => Boolean(window.__voice.last?.running));
+  const made = (page) => page.evaluate(() => window.__voice.made);
+
+  test('M1 a press again right after a stop (Chrome still ending): the 🎤 is idle at once ("Спира…"), the press listens again when the end comes — not a second stop', async ({ page }) => {
+    await start(page);
+    await openLesson(page);
+    await openNote(page, 'оценява рисковете');
+    await page.evaluate(() => { window.__stopDelay = 700; });
+    await mic(page).click();
+    await say(page, 'Първо.');
+    await mic(page).click();
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'false');
+    await expect(voiceStatus(page)).toHaveText('Спира…');
+    await mic(page).click();
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'true');
+    await expect(voiceStatus(page)).toContainText('Слуша…');
+    await expect.poll(() => made(page)).toBe(2);
+    await expect.poll(() => running(page)).toBe(true);
+    await say(page, 'Второ.');
+    await expect(noteText(page)).toHaveValue('Първо. Второ.');
+    // Pressed twice while stopping: no restart.
+    await mic(page).click();
+    await mic(page).click();
+    await mic(page).click();
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'false');
+    await page.waitForTimeout(900);
+    expect(await running(page)).toBe(false);
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'false');
+    await expect(voiceStatus(page)).toHaveText('Готово: провери текста преди запис.');
+  });
+
+  test('M2 a start that ends at once (the microphone not let go yet): one quiet retry and it listens; twice: idle with "Микрофонът още не е готов…", the next press works', async ({ page }) => {
+    await start(page);
+    await openLesson(page);
+    await openNote(page, 'оценява рисковете');
+    await page.evaluate(() => { window.__busy = 1; window.__busyKind = 'end'; });
+    await mic(page).click();
+    await expect.poll(() => made(page)).toBe(2);
+    await expect.poll(() => running(page)).toBe(true);
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'true');
+    await expect(voiceStatus(page)).toContainText('Слуша…');
+    await say(page, 'след повторение');
+    await expect(noteText(page)).toHaveValue('след повторение');
+    await mic(page).click();
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'false');
+    for (const kind of ['end', 'aborted']) {
+      await page.evaluate((k) => { window.__busy = 2; window.__busyKind = k; }, kind);
+      await mic(page).click();
+      await expect(mic(page)).toHaveAttribute('aria-pressed', 'false', { timeout: 3000 });
+      await expect(voiceStatus(page)).toHaveText('Микрофонът още не е готов. Натисни 🎤 пак след секунда.');
+    }
+    await mic(page).click();
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'true');
+    await say(page, 'и пак');
+    await expect(noteText(page)).toHaveValue('след повторение и пак');
+  });
+
+  test('M3 Chrome ends by itself after a pause (no error): the 🎤 shows it stopped and says so; with text and without', async ({ page }) => {
+    await start(page);
+    await openLesson(page);
+    await openNote(page, 'оценява рисковете');
+    await mic(page).click();
+    await say(page, 'казано');
+    await page.evaluate(() => window.__end());
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'false');
+    await expect(voiceStatus(page)).toHaveText('Диктовката спря след пауза; текстът е в полето. Натисни 🎤, за да продължиш.');
+    await mic(page).click();
+    await page.waitForTimeout(1700); // longer than "at once"
+    await page.evaluate(() => window.__end());
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'false');
+    await expect(voiceStatus(page)).toHaveText('Диктовката спря (пауза). Натисни 🎤, за да говориш пак.');
+    await mic(page).click();
+    await expect(voiceStatus(page)).toContainText('Слуша…');
+  });
+
+  test('M4 no permission: idle, the message in Bulgarian; the next press tries again ("Слуша…"), and the system taking the microphone says so', async ({ page }) => {
+    await start(page);
+    await openLesson(page);
+    await openNote(page, 'оценява рисковете');
+    await mic(page).click();
+    await page.evaluate(() => window.__fail('not-allowed'));
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'false');
+    await expect(voiceStatus(page)).toContainText('Няма разрешение за микрофона');
+    await mic(page).click();
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'true');
+    await expect(voiceStatus(page)).toContainText('Слуша…');
+    await page.waitForTimeout(1700);
+    await page.evaluate(() => window.__fail('aborted'));
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'false');
+    await expect(voiceStatus(page)).toHaveText('Диктовката беше прекъсната (микрофонът е зает). Натисни 🎤 пак.');
+  });
+
+  test('M5 a question → a note without stopping: the question keeps its words (draft), the note\'s 🎤 is idle and works (also when Chrome is not ready at once); nothing goes into the wrong field', async ({ page }) => {
+    await start(page);
+    await openLesson(page);
+    await openQuestion(page, 'оценява рисковете');
+    await mic(page).click();
+    await say(page, 'Въпросът');
+    await say(page, 'недовършен', false);
+    await openNote(page, 'Уязвимостите се докладват');
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'false');
+    await expect(voiceStatus(page)).toHaveText('');
+    await page.evaluate(() => { window.__busy = 1; window.__busyKind = 'aborted'; });
+    await mic(page).click();
+    await expect.poll(() => running(page)).toBe(true);
+    await say(page, 'Бележката');
+    await expect(noteText(page)).toHaveValue('Бележката');
+    await mic(page).click();
+    await expect.poll(async () => (await liveNotes(page)).map((n) => n.body)).toEqual(['Бележката']);
+    await openQuestion(page, 'оценява рисковете');
+    await expect(qField(page)).toHaveValue('Въпросът недовършен');
+  });
+
+  test('M6 a new note opened while 🎤 listens in the old one: the old note keeps every word; the new note\'s 🎤 is idle and works', async ({ page }) => {
+    await start(page);
+    await openLesson(page);
+    await openNote(page, 'оценява рисковете');
+    await mic(page).click();
+    await say(page, 'Старата');
+    await say(page, 'бележка', false);
+    await openNote(page, 'Уязвимостите се докладват');
+    await expect(noteText(page)).toHaveValue('');
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'false');
+    await mic(page).click();
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'true');
+    await say(page, 'Новата');
+    await expect(noteText(page)).toHaveValue('Новата');
+    await mic(page).click();
+    await expect.poll(async () => (await liveNotes(page)).map((n) => n.body).sort()).toEqual(['Новата', 'Старата бележка']);
+  });
+
+  test('M7 after the screen was off and on: the 🎤 works at the first press (also when Chrome is not ready at once)', async ({ page }) => {
+    await start(page);
+    await openLesson(page);
+    await openNote(page, 'оценява рисковете');
+    await mic(page).click();
+    await say(page, 'преди');
+    await hide(page);
+    await show(page);
+    await expect(voiceStatus(page)).toHaveText(SCREEN_OFF);
+    await page.evaluate(() => { window.__busy = 1; window.__busyKind = 'aborted'; });
+    await mic(page).click();
+    await expect(mic(page)).toHaveAttribute('aria-pressed', 'true');
+    await expect.poll(() => running(page)).toBe(true);
+    await say(page, 'след');
+    await expect(noteText(page)).toHaveValue('преди след');
   });
 });
