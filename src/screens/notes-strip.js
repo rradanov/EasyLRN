@@ -755,7 +755,12 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
     const back = returnFocus;
     returnFocus = null;
     if (focus || hadFocus) {
-      (back?.isConnected && !back.hidden && back.getClientRects().length ? back : homeButton())?.focus({ preventScroll: true });
+      // T026-D1: never back into the lesson's frame. A focus given to the frame
+      // by the app is a blur the app cannot tell from the lesson's own focus()
+      // ("unsure"), and while the frame keeps it the next tap in the lesson is
+      // no new blur: the focus goes to the strip instead.
+      const inLesson = back && back === getFrame()?.frame;
+      (back?.isConnected && !inLesson && !back.hidden && back.getClientRects().length ? back : homeButton())?.focus({ preventScroll: true });
     }
     getFrame()?.focus(null);
     return done;

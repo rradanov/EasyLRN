@@ -407,11 +407,32 @@ export function createLessonFrame({ course, lesson, lessons, fontScale = 1, init
       }, 25);
     }, 0);
   };
-  for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) window.addEventListener(type, onAppGesture, { capture: true, passive: true });
+  // The ends of a press count too: a touch gives its activation at touchend /
+  // pointerup, a long press may end more than 5 s after its touchstart (T042-I3).
+  const APP_GESTURES = ['pointerdown', 'mousedown', 'touchstart', 'keydown', 'pointerup', 'mouseup', 'touchend', 'keyup', 'click'];
+  for (const type of APP_GESTURES) window.addEventListener(type, onAppGesture, { capture: true, passive: true });
   window.addEventListener('blur', onWindowBlur);
+  // T026-D1: while the frame keeps the focus, a new tap in the lesson is no new
+  // blur — the gesture used to stay "unsure" for good after the app gave the
+  // focus to the frame or after a tap within 5 s of a press in the app. The
+  // tap itself tells: a live activation of the page while the app saw no
+  // pointer / key for longer than an activation lives (all its presses and
+  // their ends are seen above, in the capture phase) can only come from a
+  // gesture of the user in the lesson — a lesson cannot make an activation,
+  // and it has no frames of its own (D-034).
+  const ACTIVATION_SLACK_MS = 250;
   /** false | 'clean' | 'unsure' */
-  const lessonGesture = () => (gestureInLesson && document.activeElement === frame && navigator.userActivation?.isActive === true
-    ? (gestureClean ? 'clean' : 'unsure') : false);
+  const lessonGesture = () => {
+    if (document.activeElement !== frame || navigator.userActivation?.isActive !== true) return false;
+    if (gestureInLesson && gestureClean) return 'clean';
+    if (performance.now() - lastAppGesture > ACTIVATION_MS + ACTIVATION_SLACK_MS) {
+      gestureInLesson = true;
+      gestureClean = true;
+      clearInterval(tapWatch);
+      return 'clean';
+    }
+    return gestureInLesson ? 'unsure' : false;
+  };
 
   // The question of an unsure link: one at a time, in the app (never in the lesson).
   // T042-S2: after "Отказ" the lesson asks nothing more until a clean gesture in
@@ -960,7 +981,7 @@ export function createLessonFrame({ course, lesson, lessons, fontScale = 1, init
       window.removeEventListener('hashchange', stopRecording, true);
       window.removeEventListener('message', onMessage);
       window.removeEventListener('easylrn:settings', onSettings);
-      for (const type of ['pointerdown', 'mousedown', 'touchstart', 'keydown']) window.removeEventListener(type, onAppGesture, { capture: true });
+      for (const type of APP_GESTURES) window.removeEventListener(type, onAppGesture, { capture: true });
       window.removeEventListener('blur', onWindowBlur);
       clearInterval(tapWatch);
       asking?.remove();
