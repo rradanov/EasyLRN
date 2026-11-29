@@ -14,7 +14,7 @@
 //   the shell cache) before </body>.
 // - No web fonts (D-031): the old font cache `easylrn-fonts` is deleted.
 
-const VERSION = '0.19.1'; // keep in sync with src/config.js
+const VERSION = '0.19.2'; // keep in sync with src/config.js
 // Build of this version (a change of these bytes makes the browser fetch the new shell): T-078 b2.
 const RENDER_VERSION = 4; // keep in sync with src/lesson-render.js
 const BRIDGE_MARKER = '<!--easylrn:bridge-->'; // the renderer's last child of <body> (T050-D1)

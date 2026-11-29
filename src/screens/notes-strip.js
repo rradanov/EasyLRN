@@ -165,6 +165,11 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
   let notes = []; // [{ note, annotation }] of this lesson (live ones)
   let threads = []; // T-023: [{ thread, annotation|null, messages }] of this lesson (live ones; also those of its topics)
   let topics = []; // T-025: [{ topic, annotation|null }] of this lesson (the whole tree, live ones)
+  // T026-D3: a reload overtaken by a newer one returns early; what waits for
+  // the lists (the panel opened again after a discard) waits for the first
+  // reload that did fill them.
+  let markLoaded = null;
+  const loaded = new Promise((resolve) => { markLoaded = resolve; });
   let places = new Map(); // annotation id → { top, bottom } (frame coordinates, lrn:layout)
   let selection = null; // the last selection of the lesson (checked), for "Бележка"
   let selectionTimer = 0;
@@ -1989,8 +1994,10 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
     ed.timer = 0;
     const body = ed.textarea.value.slice(0, MAX_NOTE_LENGTH);
     if (body === ed.savedBody || (!ed.noteId && !body.trim())) return ed.saving;
+    const since = Date.now();
     ed.saving = ed.saving.then(async () => {
       if (body === ed.savedBody) return;
+      const drafts = [ed.noteId ? { noteId: ed.noteId } : ed.draft];
       if (ed.noteId) {
         await update(STORES.notes, ed.noteId, { body });
       } else {
@@ -2003,6 +2010,8 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
         if (!state.closed) paintTopic(state);
       }
       ed.savedBody = body;
+      // The database has it: the copy kept for this place (T026-D3) is not needed.
+      dropPendingNote({ lessonId: lesson.id, drafts: [...drafts, { noteId: ed.noteId }], body, since });
       if (!state.closed) ed.status.textContent = 'Запазено.';
     }).catch((err) => {
       console.warn('Cannot save the note of the topic:', err?.message || err);
@@ -2216,6 +2225,7 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
     notes = list;
     threads = found;
     topics = tree;
+    markLoaded();
     refreshCounts();
     queuePlace();
     if (panelMode === 'list') {
@@ -2365,7 +2375,10 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
     if (tv && !tv.closed) {
       for (const ted of tv.noteEds || []) {
         const body = ted.textarea.value.slice(0, MAX_NOTE_LENGTH);
-        if (ted.noteId && body !== ted.savedBody && body.trim()) keepPendingNote({ courseId: course.id, lessonId: lesson.id, draft: { noteId: ted.noteId }, body });
+        // T026-D3: a NEW note of a topic too (its place in the topic), as a new note of the lesson.
+        if (body !== ted.savedBody && body.trim() && (ted.noteId || ted.draft)) {
+          keepPendingNote({ courseId: course.id, lessonId: lesson.id, draft: ted.noteId ? { noteId: ted.noteId } : ted.draft, body });
+        }
         saveTopicNote(tv, ted);
       }
     }
@@ -2418,9 +2431,14 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
       console.warn('Cannot open the panel again:', err?.message || err);
     }
   }
+  // T026-D3: only a page that was hidden itself and lived on clears the panel
+  // it kept; a page loaded again after a discard may become visible after it
+  // started (a tab brought to the front) — that must not drop what the page
+  // before it kept, before it is opened again.
+  let wentHidden = false;
   const onVisibility = () => {
-    if (document.visibilityState === 'hidden') keepNow();
-    else clearOpenPanel(); // the page lived on: nothing to open again
+    if (document.visibilityState === 'hidden') { wentHidden = true; keepNow(); }
+    else if (wentHidden) clearOpenPanel(); // the page lived on: nothing to open again
   };
   document.addEventListener('visibilitychange', onVisibility);
   document.addEventListener('freeze', keepNow);
@@ -2434,7 +2452,8 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
   // The first state, without saving (no choice made yet).
   setHidden(hidden, { save: false });
   refreshCounts();
-  reload().then(reopenPanel); // T-078: a panel open when the page was discarded opens again
+  reload();
+  loaded.then(reopenPanel); // T-078: a panel open when the page was discarded opens again
   // T070-D2: a note emptied when the page went last time was deleted at this start: "Върни".
   // T072-D1: every such note of this lesson — one "Върни" brings them all back.
   takeEmptiedNotes(lesson.id).then((entries) => {

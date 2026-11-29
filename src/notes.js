@@ -15,8 +15,9 @@
 //   takes the colour away (src/screens/mark-tools.js).
 // - NOTHING of a note ever goes to the lesson: the bridge gets the annotation
 //   (id, colour null, selector = a quote of the lesson itself), never the body.
-import { STORES, byIndex, list, create, get, update, remove, restore, getAnnotation, updateAnnotation, COLORS } from './db.js';
+import { STORES, byIndex, list, create, get, update, remove, restore, getAnnotation, updateAnnotation, annotationsFor, createNote, COLORS } from './db.js';
 import { lessonRef, lessonAnnotations, annotateSelection, annotationDependents } from './annotations.js';
+import { annotateDocument, ownTopic } from './topics.js';
 
 export const MAX_NOTE_LENGTH = 20000;
 
@@ -163,6 +164,9 @@ function placeOf(lessonId, draft) {
   if (!draft || typeof draft !== 'object') return null;
   if (typeof draft.noteId === 'string' && draft.noteId) return `n:${draft.noteId}`;
   if (typeof draft.annotationId === 'string' && draft.annotationId) return `a:${draft.annotationId}`;
+  // T026-D3: a new note on selected text of a topic (🌱) of this lesson.
+  const tp = draft.target?.type === 'subtopic' && typeof draft.target.id === 'string' ? draft.selector?.position : null;
+  if (Number.isInteger(tp?.start) && Number.isInteger(tp?.end)) return `t:${lessonId}:${draft.target.id}:${tp.start}-${tp.end}`;
   const p = draft.selection?.position;
   if (Number.isInteger(p?.start) && Number.isInteger(p?.end)) return `s:${lessonId}:${p.start}-${p.end}`;
   return null;
@@ -257,6 +261,7 @@ async function writeKept({ getCourse, getLesson }, kept) {
       return null;
     }
   }
+  if (!draft.noteId && !draft.annotationId && draft.target?.type === 'subtopic') return writeKeptTopicNote(course, lesson, draft, body);
   let target = draft;
   if (draft.selection && !draft.noteId && !draft.annotationId) {
     // The async save of the page may have made the note already: write in it, never a second one.
@@ -267,6 +272,26 @@ async function writeKept({ getCourse, getLesson }, kept) {
   }
   const { note } = await saveNote({ course, lesson, draft: target, body });
   return note;
+}
+
+/**
+ * T026-D3: a new note on selected text of a topic, kept when the page went.
+ * Only a topic of this lesson; the async save of the page may have made the
+ * note already (same place in the same topic): it is written in, never a second one.
+ */
+async function writeKeptTopicNote(course, lesson, draft, body) {
+  const topic = await ownTopic(lesson, draft.target.id);
+  const sel = draft.selector;
+  if (typeof sel?.quote?.exact !== 'string' || !sel.quote.exact) return null;
+  const p = sel.position;
+  const same = (await annotationsFor({ type: 'subtopic', id: topic.id })).filter((a) => a.selector?.position?.start === p.start
+    && a.selector?.position?.end === p.end && a.selector?.quote?.exact === sel.quote.exact);
+  for (const a of same) {
+    const note = (await byIndex(STORES.notes, 'by_annotation', a.id)).sort((x, y) => (x.id < y.id ? -1 : 1))[0];
+    if (note) return note.body === body ? note : update(STORES.notes, note.id, { body: clip(body) });
+  }
+  const annotation = same[0] || await annotateDocument({ course, target: { type: 'subtopic', id: topic.id }, selector: sel, version: draft.version ?? null });
+  return createNote({ annotationId: annotation.id, body: clip(body), courseId: course.id, lessonId: lesson.id, topicId: topic.id });
 }
 
 /**

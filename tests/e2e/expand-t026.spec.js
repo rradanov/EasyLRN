@@ -13,7 +13,8 @@
 // NEVER a real request: api.anthropic.com is answered by page.route() (or, for
 // the step-by-step stream, by a fake fetch in the page); every other request
 // leaving localhost is aborted and recorded. FAKE keys only; a made-up course (D-026).
-// Known defects: test.fail(<seen>, 'T026-…: …') followed by the strict check.
+// Known defects: test.fail(<seen>, 'T026-…: …') followed by the strict check. T026-D1, D2 and D3 are
+// fixed in 0.19.2 (T-079): their checks are strict.
 import { test, expect } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { makeZip, asFile } from '../fixtures/zips.mjs';
@@ -457,7 +458,6 @@ test.describe('T026-A 0.18.1 (T-077)', () => {
     expect(mode).not.toBe('note');
   });
 
-  const D1_TEXT = 'T026-D1: lrn:tap needs a clean gesture, and the gesture is judged only at the window\'s blur (the focus going from the app into the frame); while the frame keeps the focus no blur comes, so the gesture stays what it was. The frame keeps (or gets back) the focus (a) after a tap in the lesson within 5 s of a press in the app (ignored by design) and (b) after ✕ / Escape / „Готово“ of a note, a card, a question or a topic that was opened from the text of the lesson (closePanel gives the focus back to the frame). From then on NO tap in the lesson opens anything, however long the user waits — a mark, a 📝 / 💬 / 🌱 place in the text — until the user presses something focusable in the app (☷, 💬…) and waits 5 s; the 📝 / 💬 / 🌱 of the strip still work';
   test('A-S1c the cost for an honest user: a tap on a note in the lesson soon after a press in the app does nothing (by design) — and a SECOND tap on it later, with no press in the app between, must open it (the frame already has the focus: no new blur)', async ({ page }, ti) => {
     landscapeOnly(ti);
     await start(page);
@@ -486,7 +486,6 @@ test.describe('T026-A 0.18.1 (T-077)', () => {
       third = await panel(page).isVisible();
     }
     info('A-S1c', { early, later, third, log: consoleAll.filter((l) => /gesture/.test(l)).slice(-4) });
-    test.fail(!later, D1_TEXT);
     expect(later).toBe(true);
   });
 
@@ -535,7 +534,6 @@ test.describe('T026-A 0.18.1 (T-077)', () => {
       await page.waitForTimeout(1200);
       const opened = await panel(page).isVisible() && (await page.locator('[data-field="note-text"]').inputValue().catch(() => '')) === 'Втора';
       info('A-S1e', { how, focusAfterClose: focus, opened });
-      test.fail(!opened, D1_TEXT);
       expect(opened).toBe(true);
     });
   }
@@ -1256,7 +1254,6 @@ test.describe('T026-B-F11 the text size', () => {
     const lesson = await frame.evaluate(() => parseFloat(getComputedStyle(document.getElementById('p2')).fontSize));
     info('B-F11', { topic, lesson });
     const follows = topic >= lesson * 0.8;
-    test.fail(!follows, `T026-D2: the text of a topic does not follow "Размер на текста" — at 160 % the lesson is ${lesson} px, the topic in the panel ${topic} px (the setting is applied only in the lesson frame; the panel of the app, where a topic is read next to the lesson, stays at 100 %)`);
     expect(follows).toBe(true);
   });
 });
@@ -1455,10 +1452,13 @@ test.describe('T026-C 0.19.1 (T-078)', () => {
     const next = await discard(page, context, url);
     await next.waitForTimeout(1500);
     const notes = (await db(next, 'list', 'notes')).filter((n) => !n.deleted).map((n) => n.body);
-    info('C-F1', { topicKept: topicKept.includes('и сиво'), afterDiscard: notes, reopened: await panel(next).getAttribute('data-mode') });
+    const reopened = await panel(next).getAttribute('data-mode');
+    info('C-F1', { topicKept: topicKept.includes('и сиво'), afterDiscard: notes, reopened });
     const sync = topicKept.includes('Бележка в темата и сиво');
-    test.fail(!sync, 'T026-D3: a NEW note of a topic is not kept synchronously when the page is frozen / hidden / unloaded: keepNow() keeps a copy in lrn-note-pending only for a topic note that already has a record (ted.noteId) and otherwise starts saveTopicNote() (IndexedDB, asynchronous) — a new note of the lesson does get its synchronous copy (keepPendingNote with its draft). A discard right after the freeze loses the whole new note of the topic, typed and dictated (seen 2 of 6 runs here); also the topic is not opened again after the discard');
     expect(sync).toBe(true);
+    // T-079: the note is in the database after the discard, and the topic is open again.
+    expect(notes).toContain('Бележка в темата и сиво');
+    expect(reopened).toBe('topic');
   });
 
   test('C-F2 a question in a TOPIC and a next question in a thread of a topic: the draft is kept at every key; after a discard the panel opens again with the whole text, the cursor at the end; after "Изпрати" the draft is gone', async ({ page, context }, ti) => {

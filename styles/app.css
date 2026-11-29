@@ -1555,7 +1555,7 @@ ol.activity { list-style: none; }
 .topic__links-note { font-size: 0.8rem; }
 /* The document of the app: its text with a gutter of icons at the right edge. */
 .app-doc { position: relative; padding-right: 36px; }
-.app-doc__body { overflow-wrap: anywhere; }
+.app-doc__body { overflow-wrap: anywhere; font-size: calc(1em * var(--doc-scale, 1)); } /* T026-D2: "Размер на текста" */
 .app-doc__gutter { position: absolute; top: 0; right: 0; bottom: 0; width: 34px; }
 .app-doc__icon {
   position: absolute;
