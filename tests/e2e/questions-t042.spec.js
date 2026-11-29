@@ -534,7 +534,17 @@ test.describe('T042-A-S3 lrn:tap / lrn:escape only after a gesture in the lesson
     await closePanel(page);
     // A fresh document of the lesson (its 20 s start again), then no press and no evaluate until it is armed.
     await openLessonQuiet(page);
-    const box = await target(page).boundingBox();
+    // T-026: the 💬 of the strip is drawn a moment after the lesson is anchored (it was null at times):
+    // wait until the target is there and its place is the same twice (the lesson is not armed for 20 s).
+    await expect(target(page)).toBeVisible({ timeout: 10000 });
+    let box = null;
+    await expect.poll(async () => {
+      const a = await target(page).boundingBox();
+      await page.waitForTimeout(150);
+      const b = await target(page).boundingBox();
+      box = b;
+      return Boolean(a && b && a.x === b.x && a.y === b.y && b.width > 0);
+    }, { timeout: 8000 }).toBe(true);
     await page.waitForTimeout(21000);
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
     await page.waitForTimeout(1500);

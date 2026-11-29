@@ -235,6 +235,7 @@ test.describe('T018-S security of the notes (the lesson is untrusted)', () => {
     await page.locator('[data-action="note-done"]').click();
     await mark(page, 'Уязвимостите се докладват', 'green');
     const t = await textBox(page, 'Уязвимостите се докладват');
+    await page.waitForTimeout(5600); // T-077 (T042-S1), fixed in T-026: a tap in the lesson opens a card only after a clean gesture (5 s after a press in the app)
     await page.mouse.click(t.x + 20, t.y);
     await page.locator('[data-action="add-note-to-mark"]').click();
     await noteText(page).pressSequentially('ТАЙНА-2 на маркировка');
@@ -354,6 +355,7 @@ test.describe('T018-S security of the notes (the lesson is untrusted)', () => {
     await page.keyboard.press('Escape');
     await mark(page, 'Уязвимостите се докладват', 'green');
     const t = await textBox(page, 'Уязвимостите се докладват');
+    await page.waitForTimeout(5600); // T-077 (T042-S1), fixed in T-026: a tap in the lesson opens a card only after a clean gesture (5 s after a press in the app)
     await page.mouse.click(t.x + 20, t.y);
     await page.locator('[data-action="add-note-to-mark"]').click();
     await noteText(page).pressSequentially('На маркировката');
@@ -532,6 +534,7 @@ test.describe('T018-D the data of the notes', () => {
     await openLesson(page);
     await mark(page, 'Уязвимостите се докладват', 'green');
     const t = await textBox(page, 'Уязвимостите се докладват');
+    await page.waitForTimeout(5600); // T-077 (T042-S1), fixed in T-026: a tap in the lesson opens a card only after a clean gesture (5 s after a press in the app)
     await page.mouse.click(t.x + 20, t.y);
     await page.locator('[data-action="add-note-to-mark"]').click();
     await noteText(page).pressSequentially('Бележка за гумата');
@@ -556,6 +559,7 @@ test.describe('T018-D the data of the notes', () => {
     await openLesson(page);
     await mark(page, 'Уязвимостите се докладват', 'green');
     const t = await textBox(page, 'Уязвимостите се докладват');
+    await page.waitForTimeout(5600); // T-077 (T042-S1), fixed in T-026: a tap in the lesson opens a card only after a clean gesture (5 s after a press in the app)
     await page.mouse.click(t.x + 20, t.y);
     await page.locator('[data-action="add-note-to-mark"]').click();
     await noteText(page).pressSequentially('Ще се загуби ли?');
@@ -620,6 +624,7 @@ test.describe('T018-D the data of the notes', () => {
     await mark(page, 'с последно изречение за бележка', 'pink');
     await scrollTo(page, 'с последно изречение за бележка');
     const t = await textBox(page, 'с последно изречение за бележка');
+    await page.waitForTimeout(5600); // T-077 (T042-S1), fixed in T-026: a tap in the lesson opens a card only after a clean gesture (5 s after a press in the app)
     await page.mouse.click(t.x + 20, t.y);
     await page.locator('[data-action="add-note-to-mark"]').click();
     await noteText(page).pressSequentially('Розова с бележка');
