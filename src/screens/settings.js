@@ -1,6 +1,7 @@
 // Screen "Настройки" (#/settings), T-019 (UI-DESIGN §8 without the backup,
 // which is T-031): the Claude API key, the model, the monthly cost threshold,
-// the text size, the theme, the screen orientation (T-069), the storage and the version.
+// the text size, the theme, the screen orientation (T-069), "Не изключвай екрана"
+// (T-078), the storage and the version.
 //
 // The API key (D-037):
 // - it lives in the `secrets` store (db.js), not in the settings record;
@@ -25,6 +26,7 @@ import {
 import { MODELS, DEFAULT_MODEL, validateKey, maskKey, checkKey, trimBlank, answerMaxTokens } from '../claude.js';
 import { THEMES } from '../theme.js';
 import { ORIENTATIONS, checkOrientation, orientationSupport, applyOrientation } from '../orientation.js';
+import { SCREEN_AWAKE, checkScreenAwake, wakeLockSupported, wakeLockState } from '../wake-lock.js';
 import { confirmBox } from './confirm.js';
 
 export const FONT_SCALES = Object.freeze([0.8, 0.9, 1, 1.1, 1.25, 1.4, 1.6]);
@@ -35,6 +37,13 @@ export const ORIENTATION_HINTS = Object.freeze({
   'installed-only': 'Работи, когато EasyLRN е инсталирано на началния екран. Изборът се помни и важи там.',
   ok: '„Портрет“ и „Пейзаж“ заключват екрана; „Автоматично“ го оставя да се върти според устройството.',
   refused: 'Устройството не позволи заключването сега. Изборът е запазен; отвори EasyLRN от началния екран.',
+});
+// T-078: "Не изключвай екрана" (src/wake-lock.js).
+const SCREEN_AWAKE_LABELS = { off: 'Изключено', lesson: 'Докато урокът е отворен', app: 'Докато приложението е отворено' };
+export const SCREEN_AWAKE_HINTS = Object.freeze({
+  ok: 'Екранът не угасва (скрийнсейвърът не се включва), докато урокът или приложението е отворено. По време на диктовка (🎤) екранът винаги остава включен.',
+  none: 'Този браузър не може да държи екрана включен. Диктовката (🎤) работи и без това; ако екранът угасне, издиктуваното се пази.',
+  refused: 'Устройството не позволи екранът да остане включен (например при пестене на батерията). Диктовката (🎤) работи и без това; ако екранът угасне, издиктуваното се пази.',
 });
 const BUDGET_MAX = 1000;
 /** T-020: the choices of the longest answer (max_tokens); ~0.75 words per token in Bulgarian is less. */
@@ -350,6 +359,35 @@ export function settingsScreen() {
     });
   }
 
+  // T-078: the screen stays on. No API → inactive with the reason; the device
+  // refused the lock → the choices that need it are inactive ("Изключено" stays
+  // choosable), with the reason; a later lock that is taken makes them active again.
+  const awakeSupported = wakeLockSupported();
+  const awakeInputs = SCREEN_AWAKE.map((v) => h('input', {
+    type: 'radio', name: 'settings-screen-awake', value: v, id: `settings-screen-awake-${v}`, 'data-field': `screen-awake-${v}`,
+    disabled: !awakeSupported, 'aria-describedby': 'settings-screen-awake-hint',
+  }));
+  const awakeGroup = h('div', {
+    class: 'settings__choices', role: 'radiogroup', 'aria-label': 'Не изключвай екрана', 'data-field': 'screen-awake',
+    'data-support': awakeSupported ? 'ok' : 'none', 'aria-disabled': awakeSupported ? null : 'true',
+  }, ...SCREEN_AWAKE.map((v, i) => h('label', { class: 'settings__choice', for: `settings-screen-awake-${v}` }, awakeInputs[i], ' ', SCREEN_AWAKE_LABELS[v])));
+  const awakeHint = h('p', { class: 'muted settings__hint', id: 'settings-screen-awake-hint', 'data-field': 'screen-awake-hint', role: 'status' });
+  const showAwake = (state = wakeLockState()) => {
+    const refused = awakeSupported && !state.ok && state.reason === 'refused';
+    awakeGroup.dataset.support = !awakeSupported ? 'none' : refused ? 'refused' : 'ok';
+    for (const input of awakeInputs) input.disabled = !awakeSupported || (refused && input.value !== 'off');
+    awakeHint.textContent = SCREEN_AWAKE_HINTS[awakeGroup.dataset.support];
+  };
+  showAwake();
+  for (const input of awakeInputs) {
+    input.addEventListener('change', async () => {
+      if (!input.checked) return;
+      settings = await saveSettings({ screenAwake: input.value }); // main.js applies it (easylrn:settings)
+    });
+  }
+  const onWake = (e) => { if (!destroyed) showAwake(e.detail); };
+  window.addEventListener('easylrn:wakelock', onWake);
+
   // --- Data: storage ----------------------------------------------------------------
   const storageUsed = h('span', { 'data-field': 'storage', text: '…' });
   const persistStatus = h('span', { 'data-field': 'persist', text: '…' });
@@ -400,6 +438,7 @@ export function settingsScreen() {
       row('Размер на текста', null, h('div', { class: 'settings__scale' }, smaller, scaleValue, bigger), sample),
       row('Тема', null, themeGroup, h('p', { class: 'muted settings__hint', 'data-field': 'theme-hint', text: 'Уроците следват темата на системата (браузърът не им предава избора).' })),
       row('Ориентация на екрана', null, orientationGroup, orientationHint),
+      row('Не изключвай екрана', null, awakeGroup, awakeHint),
     ),
     h('h2', { class: 'screen__heading', text: 'Данни' }),
     h('div', { class: 'settings__group' },
@@ -437,6 +476,7 @@ export function settingsScreen() {
       if (!FONT_SCALES.includes(s.fontScale)) scaleValue.textContent = `${Math.round((s.fontScale || 1) * 100)} %`;
       for (const input of themeInputs) input.checked = input.value === (THEMES.includes(s.theme) ? s.theme : 'system');
       for (const input of orientationInputs) input.checked = input.value === checkOrientation(s.orientation);
+      for (const input of awakeInputs) input.checked = input.value === checkScreenAwake(s.screenAwake);
       body.dataset.loaded = 'yes';
     } catch {
       keyStatus.textContent = 'Настройките не можаха да се прочетат.';
@@ -456,6 +496,7 @@ export function settingsScreen() {
     destroy() {
       destroyed = true;
       window.removeEventListener('easylrn:usage', onUsage);
+      window.removeEventListener('easylrn:wakelock', onWake);
       keyInput.value = ''; // a typed, unsaved key does not stay in memory of the old screen
     },
   };

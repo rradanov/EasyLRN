@@ -259,7 +259,7 @@ test.describe('T041-N voice in a note (both orientations)', () => {
     const v = await voice(page);
     expect(v.aborted + v.stopped).toBeGreaterThanOrEqual(1);
     expect(v.last.running).toBe(false);
-    expect((await liveNotes(page)).map((n) => n.body)).toEqual(['Старт среда още край']);
+    await expect.poll(async () => (await liveNotes(page)).map((n) => n.body)).toEqual(['Старт среда още край']); // the save after "Готово" is async
   });
 });
 

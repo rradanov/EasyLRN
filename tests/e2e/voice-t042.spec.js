@@ -288,7 +288,7 @@ test.describe('T042-V where the 🎤 is', () => {
 test.describe('T042-T the text', () => {
   test.beforeEach(({}, ti) => landscapeOnly(ti));
 
-  test('T1 interim results replace each other in the grey line and never reach the field or the saved note (also after the autosave); one event with two finals and an interim puts both finals in order; the interim line goes at the end', async ({ page }) => {
+  test('T1 interim results replace each other in the grey line and never reach the field or the saved note (also after the autosave); one event with two finals and an interim puts both finals in order; when the recognition ends the grey text still heard goes into the field (T-078)', async ({ page }) => {
     await start(page);
     await openLesson(page);
     await openNote(page, 'оценява рисковете');
@@ -312,7 +312,8 @@ test.describe('T042-T the text', () => {
     await page.evaluate(() => window.__end());
     await expect(interim(page)).toBeHidden();
     await expect(mic(page)).toHaveAttribute('aria-pressed', 'false');
-    await expect(noteText(page)).toHaveValue('Едно две три. Четири пет');
+    // T-078 (changed rule): when the recognition ends, the grey text still heard goes into the field (no word is lost).
+    await expect(noteText(page)).toHaveValue('Едно две три. Четири пет шест недовърше');
   });
 
   test('T2 editing while it listens: typed text stays, the cursor moved by the user is where the next final text goes; text typed between two finals is not lost; a final of only spaces changes nothing', async ({ page }) => {
@@ -535,7 +536,9 @@ test.describe('T042-S sending and leaving while it listens', () => {
       await openNote(page, 'оценява рисковете');
       await mic(page).click();
       await say(page, 'ЗАПИСАНО');
-      await say(page, 'ИЗТИЧАНЕ-МЕЖДИННО', false);
+      // T-078 (changed rule): the grey text heard when the note is left goes into it (no word is lost);
+      // what the old recognizer "says" after that still goes nowhere.
+      await say(page, 'МЕЖДИННО', false);
       await leave(page);
       await page.waitForTimeout(300);
       // The old recognizer "speaks" after it was left.
@@ -548,12 +551,12 @@ test.describe('T042-S sending and leaving while it listens', () => {
       expect(values.join('|')).not.toContain('ИЗТИЧАНЕ');
       const notes = await liveNotes(page);
       expect(JSON.stringify(notes)).not.toContain('ИЗТИЧАНЕ');
-      expect(notes.map((n) => n.body)).toEqual(['ЗАПИСАНО']);
+      expect(notes.map((n) => n.body)).toEqual(['ЗАПИСАНО МЕЖДИННО']);
       expect(await page.locator('[data-field="voice-interim"]').locator('visible=true').count()).toBe(0);
       // Listening in the next field is a new recognizer, idle until pressed.
       if (await mic(page).isVisible().catch(() => false)) await expect(mic(page)).toHaveAttribute('aria-pressed', 'false');
       const heard = await lessonHeard(page, name === 'another lesson' || name.startsWith('the course') || name.startsWith('back') ? null : frame);
-      expect(`${heard.log}${heard.ports}${heard.dom}`).not.toMatch(/ЗАПИСАНО|ИЗТИЧАНЕ/);
+      expect(`${heard.log}${heard.ports}${heard.dom}`).not.toMatch(/ЗАПИСАНО|МЕЖДИННО|ИЗТИЧАНЕ/);
     });
   }
 

@@ -33,6 +33,7 @@ import { quizLink } from './quiz-link.js';
 import { normalizeNumber, resolveLessonPath } from '../lesson-id.js';
 import { readerLayout } from './reader-layout.js';
 import { createHandleGutter } from './handle-gutter.js';
+import { lessonOpened } from '../wake-lock.js';
 
 /**
  * Find a lesson by id, number (case-insensitive, "R1" = "R01", "3" = "0003")
@@ -55,6 +56,7 @@ export const readerLink = (courseId, lesson) => link('c', courseId, 'read', less
 
 export function readerScreen({ params, query }) {
   const { courseId, lessonId } = params;
+  const lessonClosed = lessonOpened(); // T-078: "Не изключвай екрана" → "Докато урокът е отворен"
   const path = (query.get('path') || '').split('/').filter(Boolean);
   const hash = query.get('at') ? `#${query.get('at')}` : '';
   // A position from the history (T-059): whole pixels from the lesson top.
@@ -286,6 +288,7 @@ export function readerScreen({ params, query }) {
     back: { href: link('c', courseId), label: courseId },
     destroy() {
       destroyed = true;
+      lessonClosed(); // T-078: the wake lock of the lesson ends here
       window.removeEventListener('resize', onResize);
       gutter?.destroy();
       notes?.destroy();

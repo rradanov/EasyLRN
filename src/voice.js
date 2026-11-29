@@ -16,7 +16,15 @@
 //   button is hidden: the dictation of the keyboard (Gboard / Samsung 🎤) stays.
 // - A second press stops. "Слуша…" is shown (aria-pressed, a status line for
 //   screen readers). Errors are in Bulgarian.
+// - T-078: no word is lost. Whatever ends the recognition (the screen turns
+//   off / the screen saver, the page is hidden, frozen or unloaded, an error,
+//   the browser ending it after a pause), the interim (grey) text still heard
+//   goes into the field as final, with an `input` event (the note / the
+//   question draft is kept by its screen at once). After the screen came back
+//   the field shows it all with the cursor at the end, and the status line says
+//   the dictation stopped. While 🎤 listens the screen is kept on (wake-lock.js).
 import { h } from './dom.js';
+import { holdWake, releaseWake } from './wake-lock.js';
 
 export const VOICE_LANG = 'bg-BG';
 
@@ -50,11 +58,34 @@ export function voiceError(code) {
   }
 }
 
+export const SCREEN_OFF_TEXT = 'Диктовката спря, когато екранът се изключи. Натисни 🎤, за да продължиш.';
+
 const live = new Set(); // the open voice inputs (a page listens to one at a time)
+const all = new Set(); // every voice input not destroyed (the cursor after the screen came back)
 
 /** Stop every voice input of the page (a panel closes, the screen goes). */
 export function stopAllVoice() {
   for (const v of [...live]) v.stop();
+}
+/**
+ * T-078: the page is hidden / frozen / unloaded: every listening 🎤 puts its
+ * interim text into its field (as final) and stops now. Synchronous: a screen
+ * that keeps its field on the same event (notes-strip.js) calls it first.
+ */
+export function suspendAllVoice() {
+  for (const v of [...live]) v.suspend();
+}
+if (typeof document !== 'undefined') {
+  // Capture listeners on the target run before the plain ones: the text is in
+  // the field before the screens keep their fields on the same event.
+  const onHide = () => { if (document.visibilityState === 'hidden') suspendAllVoice(); };
+  document.addEventListener('visibilitychange', onHide, true);
+  document.addEventListener('freeze', suspendAllVoice, true);
+  window.addEventListener('pagehide', suspendAllVoice, true);
+  window.addEventListener('beforeunload', suspendAllVoice, true);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'hidden') for (const v of [...all]) v.back();
+  });
 }
 
 /**
@@ -78,6 +109,8 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
   let gotText = false;
   let failed = null;
   let cancelled = false; // cancel(): the text was sent / dropped — say nothing after it
+  let heard = ''; // the interim text heard last (not final yet)
+  let screenOff = false; // T-078: stopped because the page was hidden (the message stays)
 
   const show = () => {
     const ok = !destroyed && voiceAvailable() && !element.dataset.unsupported;
@@ -94,7 +127,7 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
   };
 
   /** Put `text` into the field at the cursor (a space before it when needed), as typing would. */
-  const insert = (text) => {
+  const insert = (text, { focus = true } = {}) => {
     const t = String(text || '').replace(/\s+/g, ' ').trim();
     if (!t || !field.isConnected) return;
     const focused = document.activeElement === field;
@@ -107,7 +140,7 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
     const room = field.maxLength > 0 ? field.maxLength - (field.value.length - (end - start)) : Infinity;
     if (room <= 0) return;
     const put = piece.slice(0, room);
-    if (!focused) field.focus({ preventScroll: true });
+    if (!focused && focus) field.focus({ preventScroll: true });
     field.setRangeText(put, start, end, 'end');
     at = [field.selectionStart, field.selectionEnd];
     gotText = true;
@@ -124,8 +157,24 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
       if (r?.isFinal) insert(text);
       else pending += text;
     }
-    interim.textContent = pending.trim();
+    heard = pending.trim();
+    interim.textContent = heard;
     interim.hidden = !interim.textContent;
+  };
+  /** T-078: the interim text goes into the field as final (the recognition ends without it). */
+  const commitHeard = ({ focus = false } = {}) => {
+    const t = heard;
+    heard = '';
+    interim.textContent = '';
+    interim.hidden = true;
+    if (t && !destroyed) insert(t, { focus });
+  };
+  /** The recognition is over (its end, a suspend): the 🎤 is idle, the screen may turn off. */
+  const over = () => {
+    listening = false;
+    live.delete(api);
+    releaseWake('voice');
+    paint();
   };
 
   function start() {
@@ -134,6 +183,8 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
     stopAllVoice(); // one at a time
     failed = null;
     cancelled = false;
+    screenOff = false;
+    heard = '';
     gotText = false;
     at = [field.selectionStart ?? field.value.length, field.selectionEnd ?? field.value.length];
     try {
@@ -152,14 +203,17 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
         if (msg) status.textContent = msg.text;
         if (msg?.hide) { element.dataset.unsupported = failed; show(); }
       };
+      const me = rec;
       rec.onend = () => {
-        listening = false;
+        if (rec !== me && rec !== null) return; // an old recognition (suspended) ends after a new one began
         rec = null;
-        interim.textContent = '';
-        interim.hidden = true;
-        live.delete(api);
-        paint();
+        // T-078: ended by the browser / an error / the page hidden: what was heard stays.
+        if (!cancelled) commitHeard();
+        else { heard = ''; interim.textContent = ''; interim.hidden = true; }
+        if (listening && document.visibilityState === 'hidden') screenOff = true;
+        over();
         if (cancelled) status.textContent = '';
+        else if (screenOff) status.textContent = SCREEN_OFF_TEXT;
         else if (!failed) status.textContent = gotText ? 'Готово: провери текста преди запис.' : '';
       };
       rec.start();
@@ -171,6 +225,7 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
     }
     listening = true;
     live.add(api);
+    holdWake('voice'); // T-078: the screen stays on while 🎤 listens
     status.textContent = 'Слуша… Говори; натисни 🎤 пак, за да спреш.';
     paint();
   }
@@ -182,9 +237,36 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
   function cancel() {
     if (!rec) return;
     cancelled = true;
+    heard = '';
     status.textContent = '';
     rec.onresult = null;
     try { rec.abort(); } catch { /* already stopped */ }
+  }
+  /**
+   * T-078: the page is hidden: what was heard goes into the field now (as
+   * final), the recognition is aborted (a late final of the same words would
+   * come twice) and the 🎤 is idle at once (no timer may run before the page
+   * is frozen). The status says why.
+   */
+  function suspend() {
+    if (!rec || !listening) return;
+    const r = rec;
+    commitHeard();
+    screenOff = true;
+    r.onresult = null;
+    r.onerror = null;
+    rec = null;
+    status.textContent = SCREEN_OFF_TEXT;
+    over();
+    try { r.abort(); } catch { /* already stopped */ }
+  }
+  /** T-078: the page is visible again after a suspend: the cursor at the end of the field. */
+  function back() {
+    if (!screenOff || listening || !field.isConnected) return;
+    const end = field.value.length;
+    try { field.setSelectionRange(end, end); } catch { /* not a text field */ }
+    at = [end, end];
+    if (status.textContent !== SCREEN_OFF_TEXT) status.textContent = SCREEN_OFF_TEXT;
   }
 
   // The field keeps the focus (and its guard) at a press on 🎤.
@@ -202,15 +284,22 @@ export function createVoiceInput({ field, label = 'Гласово въвежда
     get listening() { return listening; },
     stop,
     cancel,
+    suspend,
+    back,
     destroy() {
       if (destroyed) return;
+      // T-078: a panel closing while 🎤 listens keeps what was heard (the field is saved after this).
+      if (rec && listening) commitHeard();
       destroyed = true;
       if (rec) { rec.onresult = null; try { rec.abort(); } catch { /* gone */ } }
       live.delete(api);
+      all.delete(api);
+      if (listening) { listening = false; releaseWake('voice'); }
       window.removeEventListener('online', onLine);
       window.removeEventListener('offline', onLine);
     },
   };
+  all.add(api);
   paint();
   show();
   return api;

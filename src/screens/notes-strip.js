@@ -86,7 +86,8 @@ import {
 import { createAppDoc, rangeContext } from './app-doc.js';
 import { anchorTextModel, anchorDescribeRange } from '../anchor.js';
 import { annotationDependents } from '../annotations.js';
-import { createVoiceInput } from '../voice.js';
+import { createVoiceInput, suspendAllVoice } from '../voice.js';
+import { keepQuestionDraft, questionDraftText, dropQuestionDraft, keepOpenPanel, clearOpenPanel, takeOpenPanel } from '../question-drafts.js';
 import { monthState, budgetWarning, formatUSD } from '../usage.js';
 import {
   lessonThreads, threadMessages, quoteContext, startThread, sentText, addExchange, restartAnswer, finishAnswer,
@@ -1149,6 +1150,8 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
       'aria-label': state.threadId ? 'Следващ въпрос към учителя' : 'Въпрос към учителя',
       placeholder: state.threadId ? 'Следващ въпрос…' : 'Попитай учителя…',
     });
+    // T-078: the kept draft of this place (the screen turned off, the page was discarded).
+    if (!state.typed) state.typed = questionDraftText({ lessonId: lesson.id, threadId: state.threadId, draft: state.draft });
     textarea.value = state.typed || '';
     state.textarea = textarea;
     attachFieldGuard(state);
@@ -1170,6 +1173,7 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
     state.promptBox = promptBox;
     textarea.addEventListener('input', () => {
       state.typed = textarea.value;
+      keepQuestion(state); // T-078: at every change (a discard gives no event at all)
       if (!promptBox.hidden) { clearTimeout(state.previewTimer); state.previewTimer = setTimeout(() => showPromptNow(state), PROMPT_PREVIEW_MS); }
     });
     // Escape closes the panel; Ctrl+Enter sends.
@@ -1189,6 +1193,11 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
       h('div', { class: 'voice-field' }, textarea, state.voice.element), status, keyNote, budget,
       h('div', { class: 'notes-panel__actions' }, send, cancel, promptToggle, expandSlot),
       promptBox);
+  }
+  /** T-078: the draft of a question field into localStorage (synchronous). */
+  function keepQuestion(state) {
+    if (!state?.textarea || state.sending) return;
+    keepQuestionDraft({ lessonId: lesson.id, threadId: state.threadId, draft: state.draft, text: state.textarea.value });
   }
   /** The month's spend over the threshold (D-022): a warning, the user can go on. */
   async function showBudget(state) {
@@ -1361,6 +1370,7 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
     if (state.messages?.some((m) => running.has(m.id))) return;
     state.sending = true;
     state.send.disabled = true;
+    const draftBefore = state.draft; // T-078: its kept draft goes once the question is in
     try {
       const apiKey = await getApiKey();
       if (!apiKey) {
@@ -1390,6 +1400,7 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
       state.textarea.value = '';
       state.typed = '';
       state.status.textContent = '';
+      dropQuestionDraft({ lessonId: lesson.id, places: [{ threadId: thread.id }, draftBefore ? { draft: draftBefore } : null] });
       runAnswer({ state, thread, assistant, question, followUp, history: threadHistory(messages), settings, apiKey });
       await reload();
       // A question about the lesson asked in the list: its thread opens.
@@ -1468,6 +1479,7 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
     cancelAnswer(state);
     try {
       const entry = await deleteThread(lesson, state.threadId);
+      dropQuestionDraft({ lessonId: lesson.id, places: [{ threadId: state.threadId }] });
       if (entry.annotationDeleted) await getFrame()?.reloadAnnotations();
       await reload();
       if (asking === state) await closePanel({ focus: true });
@@ -2327,19 +2339,89 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
   // T018-D3: the page goes (reload, closed tab, Android puts Chrome away and may
   // kill it): the text not yet in the database is kept at once (synchronously)
   // and saved; the next start writes a kept text that did not make it.
+  // T-078: first the 🎤 puts what it heard into its field (as final), then the
+  // fields are kept: the note (as above), the question draft, the notes of a
+  // topic; and which panel was open, so that a page loaded again after a
+  // discard (Chrome on Android, the screen off for long) opens it again.
   const keepNow = () => {
+    if (destroyed) return;
+    suspendAllVoice();
     const ed = editing;
-    if (!ed || destroyed) return;
-    const body = ed.textarea.value.slice(0, MAX_NOTE_LENGTH);
-    if (body === ed.savedBody || (!ed.noteId && !body.trim())) return;
-    keepPendingNote({ courseId: course.id, lessonId: lesson.id, draft: ed.noteId ? { noteId: ed.noteId } : ed.draft, body });
-    ed.dirty = true;
-    save(ed);
+    if (ed) {
+      const body = ed.textarea.value.slice(0, MAX_NOTE_LENGTH);
+      if (body !== ed.savedBody && (ed.noteId || body.trim())) {
+        keepPendingNote({ courseId: course.id, lessonId: lesson.id, draft: ed.noteId ? { noteId: ed.noteId } : ed.draft, body });
+        ed.dirty = true;
+        save(ed);
+      }
+    }
+    if (asking && !asking.closed) keepQuestion(asking);
+    const tv = topicView;
+    if (tv && !tv.closed) {
+      for (const ted of tv.noteEds || []) {
+        const body = ted.textarea.value.slice(0, MAX_NOTE_LENGTH);
+        if (ted.noteId && body !== ted.savedBody && body.trim()) keepPendingNote({ courseId: course.id, lessonId: lesson.id, draft: { noteId: ted.noteId }, body });
+        saveTopicNote(tv, ted);
+      }
+    }
+    // A reload / a closed tab (beforeunload came first) opens nothing again;
+    // a hidden or frozen page may be discarded and loaded again: its panel is kept.
+    if (!unloading) keepOpenPanel(openPanelEntry());
   };
-  const onVisibility = () => { if (document.visibilityState === 'hidden') keepNow(); };
+  let unloading = false;
+  const onBeforeUnload = () => { keepNow(); unloading = true; clearOpenPanel(); };
+  const onPageShow = () => { unloading = false; };
+  /** What is open in the panel now (for keepOpenPanel), or null. */
+  function openPanelEntry() {
+    if (!panelMode) return null;
+    if (editing) return { lessonId: lesson.id, kind: 'note', noteId: editing.noteId || null, draft: editing.noteId ? null : editing.draft };
+    if (asking && !asking.closed) {
+      if (asking.list) return { lessonId: lesson.id, kind: 'questions' };
+      return { lessonId: lesson.id, kind: 'question', threadId: asking.threadId || null, draft: asking.threadId ? null : asking.draft };
+    }
+    if (topicView && !topicView.closed) return { lessonId: lesson.id, kind: 'topic', topicId: topicView.topicId };
+    return null;
+  }
+  /** T-078: after a new load of the page, the panel that was open when it went (once). */
+  async function reopenPanel() {
+    const kept = takeOpenPanel(lesson.id);
+    if (!kept || destroyed || panelMode) return;
+    try {
+      if (kept.kind === 'note') {
+        const d = kept.draft || {};
+        const pos = d.selection?.position;
+        const item = notes.find((x) => (kept.noteId && x.note.id === kept.noteId)
+          || (d.annotationId && x.annotation.id === d.annotationId)
+          || (pos && x.annotation.selector?.position?.start === pos.start && x.annotation.selector?.position?.end === pos.end));
+        if (item) openNote(item.note.id);
+      } else if (kept.kind === 'questions') {
+        await openQuestions();
+      } else if (kept.kind === 'question') {
+        if (kept.threadId) {
+          if (threads.some((x) => x.thread.id === kept.threadId)) await openThread({ threadId: kept.threadId });
+        } else if (kept.draft) {
+          const annotationId = kept.draft.annotationId || kept.draft.place?.annotationId || null;
+          const annotation = annotationId ? (getFrame()?.annotations || []).find((a) => a.id === annotationId) || null : null;
+          await openThread({ draft: { ...kept.draft, annotation } });
+        }
+      } else if (kept.kind === 'topic' && kept.topicId) {
+        if (topics.some((x) => x.topic.id === kept.topicId)) await openTopic(kept.topicId);
+      }
+      const field = asking?.textarea || editing?.textarea;
+      if (field) { const end = field.value.length; field.setSelectionRange(end, end); }
+    } catch (err) {
+      console.warn('Cannot open the panel again:', err?.message || err);
+    }
+  }
+  const onVisibility = () => {
+    if (document.visibilityState === 'hidden') keepNow();
+    else clearOpenPanel(); // the page lived on: nothing to open again
+  };
   document.addEventListener('visibilitychange', onVisibility);
+  document.addEventListener('freeze', keepNow);
   window.addEventListener('pagehide', keepNow);
-  window.addEventListener('beforeunload', keepNow);
+  window.addEventListener('beforeunload', onBeforeUnload);
+  window.addEventListener('pageshow', onPageShow);
   window.visualViewport?.addEventListener('resize', fitViewport);
   let observer = null;
   try { observer = new ResizeObserver(queuePlace); observer.observe(slot); } catch { /* old engine: resize only */ }
@@ -2347,7 +2429,7 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
   // The first state, without saving (no choice made yet).
   setHidden(hidden, { save: false });
   refreshCounts();
-  reload();
+  reload().then(reopenPanel); // T-078: a panel open when the page was discarded opens again
   // T070-D2: a note emptied when the page went last time was deleted at this start: "Върни".
   // T072-D1: every such note of this lesson — one "Върни" brings them all back.
   takeEmptiedNotes(lesson.id).then((entries) => {
@@ -2412,10 +2494,10 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
     },
     destroy() {
       if (destroyed) return;
+      dropVoices(); // T-078: what the 🎤 heard goes into its field first
       const ed = editing;
       if (ed) save(ed); // the last text is written (the save does not need this screen)
       destroyed = true;
-      dropVoices();
       clearTimeout(selectionTimer);
       clearTimeout(undoTimer);
       clearTimeout(focusTimer);
@@ -2428,8 +2510,10 @@ export function createNotesStrip({ getFrame, getTool = () => null, getToolColor 
       window.removeEventListener('keydown', onFocusKey, true);
       window.removeEventListener('blur', onWindowBlur);
       document.removeEventListener('visibilitychange', onVisibility);
+      document.removeEventListener('freeze', keepNow);
       window.removeEventListener('pagehide', keepNow);
-      window.removeEventListener('beforeunload', keepNow);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pageshow', onPageShow);
       unguardFrame();
       clearTimeout(splitTimer);
       setCover(0);

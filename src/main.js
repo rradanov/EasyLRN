@@ -9,6 +9,7 @@ import { registerServiceWorker } from './sw-client.js';
 import { initStorage, getSettings, getCourse, getLesson } from './db.js';
 import { flushPendingNote } from './notes.js';
 import { applyOrientation } from './orientation.js';
+import { setScreenAwake } from './wake-lock.js';
 import { applyTheme } from './theme.js';
 import { coursesScreen } from './screens/courses.js';
 import { courseScreen } from './screens/course.js';
@@ -126,10 +127,11 @@ function startApp() {
   flushPendingNote({ getCourse, getLesson });
 
   // Theme (T-019) and the screen orientation (T-069): from the settings at start, then on every change.
-  getSettings().then((s) => { applyTheme(s.theme); applyOrientation(s.orientation); }).catch(() => {});
+  getSettings().then((s) => { applyTheme(s.theme); applyOrientation(s.orientation); setScreenAwake(s.screenAwake); }).catch(() => {});
   window.addEventListener('easylrn:settings', (event) => {
     applyTheme(event.detail?.theme);
     if (event.detail && 'orientation' in event.detail) applyOrientation(event.detail.orientation);
+    if (event.detail && 'screenAwake' in event.detail) setScreenAwake(event.detail.screenAwake); // T-078
   });
 
   const banner = document.getElementById('update-banner');
