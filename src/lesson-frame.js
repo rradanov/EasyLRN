@@ -384,6 +384,7 @@ export function createLessonFrame({ course, lesson, lessons, fontScale = 1, init
   let gestureInLesson = false;
   let gestureClean = false;
   let lastAppGesture = -Infinity;
+  let lastReclaim = -Infinity; // T026-D1: when the app last took the focus back from the frame
   const onAppGesture = () => { gestureInLesson = false; gestureClean = false; lastAppGesture = performance.now(); };
   // A tap in the lesson gives the page an activation: at once with a mouse (its
   // mousedown comes before the focus moves), within a moment with a finger (at
@@ -396,7 +397,9 @@ export function createLessonFrame({ course, lesson, lessons, fontScale = 1, init
     setTimeout(() => {
       if (destroyed || !frame || document.activeElement !== frame) return;
       gestureInLesson = true;
-      gestureClean = at - lastAppGesture > ACTIVATION_MS;
+      // T026-D1: a blur right after the app took the focus back is the lesson's
+      // own focus() (a real tap comes at the pace of a hand): never clean.
+      gestureClean = at - lastAppGesture > ACTIVATION_MS && at - lastReclaim > RESTEAL_MS;
       clearInterval(tapWatch);
       if (!gestureClean || navigator.userActivation?.isActive) return;
       gestureClean = false;
@@ -430,11 +433,15 @@ export function createLessonFrame({ course, lesson, lessons, fontScale = 1, init
   // focus). So when something of the lesson is dropped for want of a clean
   // gesture, the app takes the focus back (at most twice a second): the next
   // real tap in the lesson is a new blur, clean once 5 s have passed.
+  // A lesson that takes the focus again at once only gets "unsure" blurs:
+  // a blur within RESTEAL_MS of a reclaim never counts as a tap (onWindowBlur).
+  const RESTEAL_MS = 400;
   let lastDrop = -Infinity;
   const reclaimFocus = () => {
     const now = performance.now();
     if (destroyed || document.activeElement !== frame || now - lastDrop < 500) return;
     lastDrop = now;
+    lastReclaim = now;
     gestureInLesson = false;
     clearInterval(tapWatch);
     watchFrom = null;
